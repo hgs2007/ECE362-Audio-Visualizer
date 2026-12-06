@@ -1,11 +1,15 @@
 #include "eeprom.h"
 
+#include <string.h>
+
 #include "hardware/i2c.h"
 #include "pico/stdlib.h"
 
 #define VIEW_SLOT 0 // first byte in the chip holds the view
 #define SENSITIVITY_SLOT 1 // second byte holds the mic sensitivity level
 #define COLOR_SLOT 2 // third byte holds the color
+#define TOP_SCORE_SLOT 3 // bytes 3, 4, and 5 hold the game's top three scores, best first
+#define BLANK_BYTE 0xFF // what an erased EEPROM byte reads as
 
 const int EEPROM_SDA_GPIO = 4;
 const int EEPROM_SCL_GPIO = 5;
@@ -45,9 +49,9 @@ static bool eeprom_read(uint16_t slot, uint8_t *data, int length)
 
 // start with Waveform, Medium sensitivity, and RGB, then check for saved choices
 // return true if the saved view is valid
-bool eeprom_load_choices(bool *show_spectrum, bool *band_mix_on, uint8_t *sensitivity)
+bool eeprom_load_choices(uint8_t *view, bool *band_mix_on, uint8_t *sensitivity)
 {
-    *show_spectrum = false; // default to Waveform if the read fails
+    *view = 0; // default to Waveform if the read fails
     *sensitivity = SENSITIVITY_DEFAULT; // default to Medium if the read fails
     *band_mix_on = false; // default to RGB if the read fails
     uint8_t saved[COLOR_SLOT + 1]; // read bytes 0, 1, and 2 in one transfer
@@ -56,13 +60,17 @@ bool eeprom_load_choices(bool *show_spectrum, bool *band_mix_on, uint8_t *sensit
         return false;
     }
 
-    *show_spectrum = saved[VIEW_SLOT] == 1; // 0 is Waveform, 1 is Spectrum
+    bool view_saved = saved[VIEW_SLOT] < VIEW_COUNT; // a blank chip reads 0xFF, so keep Waveform
+    if(view_saved)
+    {
+        *view = saved[VIEW_SLOT];
+    }
     *band_mix_on = saved[COLOR_SLOT] == SAVED_BAND_MIX;
     if(saved[SENSITIVITY_SLOT] < SENSITIVITY_LEVEL_COUNT) // a blank chip reads 0xFF, so keep the default
     {
         *sensitivity = saved[SENSITIVITY_SLOT];
     }
-    return saved[VIEW_SLOT] == 0 || *show_spectrum; // only 0 and 1 count as a saved view
+    return view_saved;
 }
 
 // save one byte and read it back to check it
@@ -84,10 +92,31 @@ static bool eeprom_write_byte(uint16_t slot, uint8_t value)
     return eeprom_read(slot, &saved, 1) && saved == value; // compare only if we got a byte back
 }
 
-// save 0 for Waveform or 1 for Spectrum
-bool eeprom_save_view(bool show_spectrum)
+// fill in the saved top scores, with 0 for a blank byte or a failed read
+void eeprom_load_top_scores(uint8_t *scores, int count)
 {
-    return eeprom_write_byte(VIEW_SLOT, show_spectrum); // true is stored as 1, false as 0
+    if(!eeprom_read(TOP_SCORE_SLOT, scores, count))
+    {
+        memset(scores, 0, count);
+        return;
+    }
+    for(int i = 0; i < count; ++i)
+    {
+        if(scores[i] == BLANK_BYTE)
+        {
+            scores[i] = 0;
+        }
+    }
+}
+
+// save 0 for Waveform, 1 for Spectrum, or 2 for Game
+bool eeprom_save_view(uint8_t view)
+{
+    if(view >= VIEW_COUNT)
+    {
+        return false; // don't store a view the load code would ignore
+    }
+    return eeprom_write_byte(VIEW_SLOT, view);
 }
 
 // save 0 for Low, 1 for Medium, or 2 for High
@@ -104,4 +133,17 @@ bool eeprom_save_sensitivity(uint8_t sensitivity)
 bool eeprom_save_color(bool band_mix_on)
 {
     return eeprom_write_byte(COLOR_SLOT, band_mix_on ? SAVED_BAND_MIX : 0);
+}
+
+// save the top scores one byte at a time, 0xFF is left unused because it means blank
+bool eeprom_save_top_scores(const uint8_t *scores, int count)
+{
+    for(int i = 0; i < count; ++i)
+    {
+        if(scores[i] == BLANK_BYTE || !eeprom_write_byte(TOP_SCORE_SLOT + i, scores[i]))
+        {
+            return false;
+        }
+    }
+    return true;
 }

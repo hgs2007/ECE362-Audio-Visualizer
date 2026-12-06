@@ -123,3 +123,72 @@ void spectrum_measure(const uint16_t samples[SPECTRUM_SAMPLE_COUNT], int mean,
         amplitudes[bar] = sqrtf(peak_power) * (4.0f / SPECTRUM_SAMPLE_COUNT);
     }
 }
+
+// strength of one bin from the last FFT, using the same scale as the bars
+static float bin_strength(int bin)
+{
+    float real = fft_real[bin];
+    float imag = fft_imag[bin];
+    return sqrtf(real * real + imag * imag) * (4.0f / SPECTRUM_SAMPLE_COUNT);
+}
+
+// a whistle is close to one pure tone, so it shows up as one tall bin with quiet bins around it
+float spectrum_peak_frequency(float low_hz, float high_hz, float *strength, float *tonality)
+{
+    const float bin_hz = (float)SPECTRUM_SAMPLE_RATE_HZ / SPECTRUM_SAMPLE_COUNT; // 62.5 Hz per bin
+    int first = (int)(low_hz / bin_hz);
+    int last = (int)(high_hz / bin_hz);
+    // keep one bin free on each side for the interpolation below, and skip bin 0 (steady voltage)
+    if(first < 1)
+    {
+        first = 1;
+    }
+    if(last > SPECTRUM_SAMPLE_COUNT / 2 - 2)
+    {
+        last = SPECTRUM_SAMPLE_COUNT / 2 - 2;
+    }
+
+    int best = first;
+    float best_strength = 0.0f;
+    float total = 0.0f;
+    for(int bin = first; bin <= last; ++bin)
+    {
+        float value = bin_strength(bin);
+        total += value;
+        if(value > best_strength)
+        {
+            best_strength = value;
+            best = bin;
+        }
+    }
+
+    // bins are 62.5 Hz apart, too coarse for a smooth game, so fit a curve through the peak
+    // and its two neighbors and use the top of that curve as the real frequency
+    float left = bin_strength(best - 1);
+    float right = bin_strength(best + 1);
+    float curve = left - 2.0f * best_strength + right; // negative when best is a real peak
+    float offset = 0.0f; // how far the true peak sits from the center of the best bin
+    if(curve < 0.0f)
+    {
+        offset = 0.5f * (left - right) / curve;
+        if(offset > 0.5f)
+        {
+            offset = 0.5f;
+        }
+        else if(offset < -0.5f)
+        {
+            offset = -0.5f;
+        }
+    }
+
+    float average = total / (last - first + 1);
+    // a peak on the first or last bin is usually the side of a louder sound outside the range,
+    // like a voice below it, so it doesn't count as a tone
+    if(best == first || best == last)
+    {
+        best_strength = 0.0f;
+    }
+    *strength = best_strength;
+    *tonality = average > 0.0f ? best_strength / average : 0.0f;
+    return (best + offset) * bin_hz;
+}

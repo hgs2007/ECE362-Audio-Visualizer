@@ -5,6 +5,7 @@
 #include "hardware/dma.h"
 #include "pico/stdlib.h"
 #include "eeprom.h"
+#include "flappy.h"
 #include "rgb_matrix.h"
 #include "lcd.h"
 #include "spectrum.h"
@@ -19,7 +20,7 @@ const int CHANGE_BUTTON_GPIO = 26; // changes the selected setting
 const int STATUS_LED_GPIO = 22;
 const int REPORT_PAUSE_MS = 250; // print mic stats at most four times a second
 const int FIRST_ADC_GPIO = 40; // start counting ADC inputs at GP40
-const int AUDIO_SAMPLE_RATE_HZ = 16000; // 256 samples at 16 kHz is 16 ms of sound
+const int AUDIO_SAMPLE_RATE_HZ = SPECTRUM_SAMPLE_RATE_HZ; // 256 samples at 16 kHz is 16 ms of sound
 const int ADC_COUNTS_PER_ROW = 32; // move the waveform one row per 32 counts from center
 const int SPECTRUM_NOISE_FLOOR = 6; // ignore small FFT readings from a quiet mic
 const int SPECTRUM_COUNTS_PER_ROW = 8; // grow a bar by one row per 8 counts above the floor
@@ -28,6 +29,11 @@ const int BASS_BAR_COUNT = 4; // bars 0 through 3 are bass
 const int TREBLE_FIRST_BAR = 12; // bars are numbered 0 to 15
 const int WAVE_MID_ROWS = 3; // switch from blue to green this far from center
 const int WAVE_PEAK_ROWS = 8; // switch from green to red this far from center
+const float WHISTLE_MIN_HZ = 500.0f; // look for a whistle between these two frequencies
+const float WHISTLE_MAX_HZ = 4000.0f;
+// guesses to tune on the real board, using the "whistle" line in the serial log
+const float WHISTLE_MIN_STRENGTH = 15.0f; // quieter peaks don't count as a whistle
+const float WHISTLE_MIN_TONALITY = 5.0f; // the peak must be 5 times the average, so talking and claps don't count
 
 // these arrays stay around between calls and are only used in this file
 static uint16_t audio_samples[AUDIO_BLOCK_SAMPLES]; // holds the 12-bit mic readings from DMA
@@ -38,6 +44,11 @@ static int audio_dma_channel; // channel number the SDK gives us
 static int audio_min;
 static int audio_max;
 static int audio_mean;
+
+// keep the last whistle reading for the serial log, so the thresholds are easy to tune
+static float whistle_pitch;
+static float whistle_strength;
+static float whistle_tonality;
 
 // use these numbers as indexes into the peak and color arrays
 const int BASS = 0;
@@ -51,6 +62,14 @@ enum {
     SETTING_COLOR, // byte 2
     SETTING_COUNT
 };
+
+// views in the order the change button cycles through them, also the value saved in byte 0
+enum {
+    VIEW_WAVEFORM,
+    VIEW_SPECTRUM,
+    VIEW_GAME,
+};
+const char *const VIEW_NAMES[VIEW_COUNT] = {"Waveform", "Spectrum", "Game"};
 
 // sensitivity scales how far the waveform and bars move for the same sound
 // Medium keeps the picture the way it looked before sensitivity existed
@@ -92,9 +111,9 @@ static void mic_init(void)
 }
 
 // view name for the LCD and serial output
-static const char *mode_name(bool show_spectrum)
+static const char *mode_name(uint8_t view)
 {
-    return show_spectrum ? "Spectrum" : "Waveform";
+    return VIEW_NAMES[view];
 }
 
 // use the full color name in the serial output
@@ -103,23 +122,71 @@ static const char *color_name(bool band_mix_on)
     return band_mix_on ? "Band Mix" : "RGB";
 }
 
-// show the selected setting and its value, with a reminder of what each button does
-static void show_controls(int selected, bool show_spectrum, uint8_t sensitivity, bool band_mix_on)
+// write the selected setting and its value, like "Sens:Medium"
+static void setting_text(char *text, size_t size, int selected, uint8_t view, uint8_t sensitivity,
+                         bool band_mix_on)
 {
-    char top[LCD_COLUMNS + 1]; // one extra byte for the null at the end of the string
     if(selected == SETTING_VIEW)
     {
-        snprintf(top, sizeof(top), "View:%s", mode_name(show_spectrum)); // limit the text to the array size
+        snprintf(text, size, "View:%s", mode_name(view)); // limit the text to the array size
     }
     else if(selected == SETTING_SENSITIVITY)
     {
-        snprintf(top, sizeof(top), "Sens:%s", SENSITIVITY_NAMES[sensitivity]);
+        snprintf(text, size, "Sens:%s", SENSITIVITY_NAMES[sensitivity]);
     }
     else
     {
-        snprintf(top, sizeof(top), "Color:%s", color_name(band_mix_on));
+        snprintf(text, size, "Color:%s", color_name(band_mix_on));
     }
-    lcd_show_lines(top, "21 Next 26 Edit");
+}
+
+// write the game status, kept to 16 characters even for a 3-digit score
+static void game_text(char *text, size_t size)
+{
+    flappy_state_t state = flappy_state();
+    if(state == FLAPPY_READY)
+    {
+        snprintf(text, size, "Whistle to fly!");
+    }
+    else if(state == FLAPPY_PLAYING)
+    {
+        int best = flappy_top_scores()[0];
+        if(flappy_score() > best)
+        {
+            best = flappy_score(); // the best goes up live once this game passes it
+        }
+        snprintf(text, size, "Pts:%d Best:%d", flappy_score(), best);
+    }
+    else if(flappy_rank() == 0)
+    {
+        snprintf(text, size, "New best: %d!", flappy_score());
+    }
+    else if(flappy_rank() > 0)
+    {
+        snprintf(text, size, "Rank #%d! Pts:%d", flappy_rank() + 1, flappy_score());
+    }
+    else
+    {
+        snprintf(text, size, "Crash! Pts:%d", flappy_score());
+    }
+}
+
+// show the selected setting and its value, with a reminder of what each button does
+// in the game, the score takes the top line and the setting moves to the bottom
+static void show_controls(int selected, uint8_t view, uint8_t sensitivity, bool band_mix_on)
+{
+    char setting[LCD_COLUMNS + 1]; // one extra byte for the null at the end of the string
+    setting_text(setting, sizeof(setting), selected, view, sensitivity, band_mix_on);
+    if(view == VIEW_GAME)
+    {
+        char status[LCD_COLUMNS + 1];
+        game_text(status, sizeof(status));
+        lcd_show_lines(status, setting);
+    }
+    else
+    {
+        lcd_show_lines(setting, "21 Next 26 Edit");
+    }
 }
 
 // first 4 bars are bass, next 8 are mids, last 4 are treble
@@ -271,8 +338,19 @@ static void clear_frame(void)
     }
 }
 
+// listen for a clear whistle: loud enough, and much stronger than the frequencies around it
+static bool hear_whistle(float gain, float *pitch_hz)
+{
+    whistle_pitch = spectrum_peak_frequency(WHISTLE_MIN_HZ, WHISTLE_MAX_HZ, &whistle_strength,
+                                            &whistle_tonality);
+    whistle_strength *= gain; // higher sensitivity lets quieter whistles count
+    *pitch_hz = whistle_pitch;
+    return whistle_strength >= WHISTLE_MIN_STRENGTH && whistle_tonality >= WHISTLE_MIN_TONALITY;
+}
+
 // use the samples we just got, then start another capture
-static void finish_audio_block(bool show_spectrum, bool band_mix_on, uint8_t sensitivity)
+// returns what happened in the game, or FLAPPY_NOTHING in the other views
+static flappy_event_t finish_audio_block(uint8_t view, bool band_mix_on, uint8_t sensitivity)
 {
     float gain = SENSITIVITY_GAINS[sensitivity]; // 0.5, 1, or 2 times the usual size
     // wait before reading the array so we have the full block from DMA
@@ -283,8 +361,8 @@ static void finish_audio_block(bool show_spectrum, bool band_mix_on, uint8_t sen
     measure_audio_block();
     clear_frame();
     float amplitudes[SPECTRUM_BAR_COUNT]; // one strength value for each of the 16 bars
-    // regular RGB waveform only needs the samples, Band Mix also needs their frequencies
-    if(show_spectrum || band_mix_on)
+    // regular RGB waveform only needs the samples, the other views and Band Mix also need frequencies
+    if(view != VIEW_WAVEFORM || band_mix_on)
     {
         spectrum_measure(audio_samples, audio_mean, amplitudes);
         // scale before drawing or mixing, so sensitivity also moves the noise floor and band colors
@@ -294,7 +372,15 @@ static void finish_audio_block(bool show_spectrum, bool band_mix_on, uint8_t sen
         }
     }
     uint8_t mixed = band_mix_on ? mix_band_colors(amplitudes) : 0; // zero tells the drawing code to use regular RGB
-    if(show_spectrum)
+    flappy_event_t event = FLAPPY_NOTHING;
+    if(view == VIEW_GAME)
+    {
+        float pitch_hz;
+        bool whistling = hear_whistle(gain, &pitch_hz);
+        event = flappy_update(whistling, pitch_hz);
+        flappy_draw(pixels);
+    }
+    else if(view == VIEW_SPECTRUM)
     {
         draw_spectrum(amplitudes, mixed);
     }
@@ -306,27 +392,52 @@ static void finish_audio_block(bool show_spectrum, bool band_mix_on, uint8_t sen
     // set DMA back to the start of the array before turning the ADC back on
     dma_channel_transfer_to_buffer_now(audio_dma_channel, audio_samples, AUDIO_BLOCK_SAMPLES);
     adc_run(true);
+    return event;
 }
 
 // print the sample range so we can see if the mic is picking up sound
-static void report_mic_level(bool show_spectrum)
+static void report_mic_level(uint8_t view)
 {
     // peak to peak spans the whole wave, from the lowest sample to the highest
     printf("mic GP%d: min=%d max=%d mean=%d peak_to_peak=%d mode=%s\n",
-           MIC_GPIO, audio_min, audio_max, audio_mean, audio_max - audio_min, mode_name(show_spectrum));
+           MIC_GPIO, audio_min, audio_max, audio_mean, audio_max - audio_min, mode_name(view));
+    if(view == VIEW_GAME)
+    {
+        // whole numbers only, so this works without float support in printf
+        printf("whistle: pitch=%dHz strength=%d (need %d) tonality=%d (need %d)\n",
+               (int)whistle_pitch, (int)whistle_strength, (int)WHISTLE_MIN_STRENGTH,
+               (int)whistle_tonality, (int)WHISTLE_MIN_TONALITY);
+    }
 }
 
-// save the opposite view and hand the new choice back to the main loop
-static bool switch_view(bool show_spectrum)
+// save the next view (Waveform, Spectrum, Game, then back) and hand it back to the main loop
+static uint8_t switch_view(uint8_t view)
 {
-    bool next_view = !show_spectrum; // true is Spectrum and false is Waveform
+    uint8_t next_view = (view + 1) % VIEW_COUNT;
     if(eeprom_save_view(next_view))
     {
         printf("Saved %s to EEPROM.\n", mode_name(next_view));
         return next_view;
     }
     puts("Could not save the view to EEPROM at 0x50.");
-    return show_spectrum; // keep the old choice if the save failed
+    return view; // keep the old choice if the save failed
+}
+
+// after a crash, save the scoreboard if the score made the top three, so it survives power-off
+static void record_score(void)
+{
+    if(flappy_rank() < 0)
+    {
+        return;
+    }
+    if(eeprom_save_top_scores(flappy_top_scores(), FLAPPY_TOP_COUNT))
+    {
+        printf("Score %d saved to EEPROM in place %d.\n", flappy_score(), flappy_rank() + 1);
+    }
+    else
+    {
+        puts("Could not save the top scores to EEPROM at 0x50.");
+    }
 }
 
 // move to the next sensitivity level and wrap from High back to Low
@@ -372,18 +483,23 @@ int main(void)
         return 1; // stop here if PIO setup failed so we never try to send a frame
     }
     eeprom_init();
-    bool show_spectrum;
+    uint8_t view;
     bool band_mix_on;
     uint8_t sensitivity;
     // fill all three choices and report if the view was saved
-    bool restored = eeprom_load_choices(&show_spectrum, &band_mix_on, &sensitivity);
+    bool restored = eeprom_load_choices(&view, &band_mix_on, &sensitivity);
     printf("Mode: %s (%s). 21 selects a setting, 26 changes it.\n",
-           mode_name(show_spectrum), restored ? "loaded from EEPROM" : "default");
+           mode_name(view), restored ? "loaded from EEPROM" : "default");
     printf("Sensitivity: %s.\n", SENSITIVITY_NAMES[sensitivity]);
     printf("Color: %s.\n", color_name(band_mix_on));
+    uint8_t top_scores[FLAPPY_TOP_COUNT];
+    eeprom_load_top_scores(top_scores, FLAPPY_TOP_COUNT);
+    flappy_load_top_scores(top_scores);
+    printf("Game top scores: %d, %d, %d.\n", top_scores[0], top_scores[1], top_scores[2]);
+    flappy_reset(); // the game waits for a whistle, in case we start in the Game view
     int selected = SETTING_VIEW; // start on the first setting, byte 0
     lcd_init();
-    show_controls(selected, show_spectrum, sensitivity, band_mix_on); // show the choices we started with
+    show_controls(selected, view, sensitivity, band_mix_on); // show the choices we started with
 
     spectrum_init(); // build the FFT tables once at startup
     mic_init(); // start filling the first sample block
@@ -406,7 +522,7 @@ int main(void)
         bool serial_request = getchar_timeout_us(0) == 'm'; // check the key without waiting
 
         // keep the old choices so we can tell which saves actually worked
-        bool old_view = show_spectrum;
+        uint8_t old_view = view;
         uint8_t old_sensitivity = sensitivity;
         bool old_color = band_mix_on;
         bool selection_moved = false;
@@ -422,7 +538,7 @@ int main(void)
         {
             if(selected == SETTING_VIEW)
             {
-                show_spectrum = switch_view(show_spectrum);
+                view = switch_view(view);
             }
             else if(selected == SETTING_SENSITIVITY)
             {
@@ -436,9 +552,13 @@ int main(void)
         // the 'm' key still switches the view directly, whichever setting is selected
         if(serial_request)
         {
-            show_spectrum = switch_view(show_spectrum);
+            view = switch_view(view);
         }
-        bool choice_changed = show_spectrum != old_view || sensitivity != old_sensitivity || band_mix_on != old_color;
+        if(view != old_view && view == VIEW_GAME)
+        {
+            flappy_reset(); // every visit to the game starts on the waiting screen
+        }
+        bool choice_changed = view != old_view || sensitivity != old_sensitivity || band_mix_on != old_color;
         if(choice_changed)
         {
             frame_ready = false; // stop refreshing the picture drawn with the old choices
@@ -446,14 +566,22 @@ int main(void)
         // leave the LCD alone if nothing changed
         if(choice_changed || selection_moved)
         {
-            show_controls(selected, show_spectrum, sensitivity, band_mix_on);
+            show_controls(selected, view, sensitivity, band_mix_on);
         }
 
         // once all 256 sample slots are filled, DMA goes idle
         if(!dma_channel_is_busy(audio_dma_channel))
         {
-            finish_audio_block(show_spectrum, band_mix_on, sensitivity);
+            flappy_event_t event = finish_audio_block(view, band_mix_on, sensitivity);
             frame_ready = true; // we can scan this picture until the next block finishes
+            if(event == FLAPPY_CRASHED)
+            {
+                record_score();
+            }
+            if(event != FLAPPY_NOTHING)
+            {
+                show_controls(selected, view, sensitivity, band_mix_on); // new score or game state
+            }
         }
 
         // leave time to refresh the matrix between serial prints
@@ -461,7 +589,7 @@ int main(void)
         {
             led_on = !led_on; // blink the status LED to show the loop is running
             gpio_put(STATUS_LED_GPIO, led_on);
-            report_mic_level(show_spectrum);
+            report_mic_level(view);
             next_report = make_timeout_time_ms(REPORT_PAUSE_MS); // next print is 250 ms from now
         }
 
